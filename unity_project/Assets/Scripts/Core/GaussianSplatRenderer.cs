@@ -294,6 +294,16 @@ namespace CG3DGS.Core
             shRest1Buffer.SetData(shRest1PerSplat);
         }
 
+        [SerializeField] private float colliderOverlayCreaseAngle = 25f;
+        [SerializeField] private float colliderOverlayHeightLimit = 0f; // <= 0 means no height cutoff.
+
+        /// <summary>
+        /// Builds the F5 wireframe overlay mesh from a proxy collider.
+        /// For axis-aligned heightfield/voxel boxes, welds shared edges on millimetre grid keys
+        /// and skips triangulation diagonals. For general diagonal triangle meshes (e.g. TSDF or
+        /// Poisson colliders), extracts boundary edges plus sharp crease edges exceeding
+        /// colliderOverlayCreaseAngle so curved/sloped surfaces remain legible.
+        /// </summary>
         public void SetColliderOverlay(Mesh proxy)
         {
             ReleaseColliderLines();
@@ -301,25 +311,95 @@ namespace CG3DGS.Core
             Vector3[] vertices = proxy.vertices;
             int[] triangles = proxy.triangles;
             var lines = new List<int>();
-            var edges = new HashSet<(Vector3Int, Vector3Int)>();
-            // These height-field boxes duplicate vertices along shared seams.
-            // Weld edge keys to millimetres without touching the physics mesh.
-            float ceiling = proxy.bounds.min.y + 1.15f;
-            for (int i = 0; i < triangles.Length; i++)
+            bool useHeightLimit = colliderOverlayHeightLimit > 0f;
+            float ceiling = proxy.bounds.min.y + colliderOverlayHeightLimit;
+
+            // Detect whether this mesh contains diagonal (non-axis-aligned) edges.
+            int nonAxisEdges = 0;
+            int sampledEdges = 0;
+            for (int i = 0; i < triangles.Length && sampledEdges < 300; i += 3)
             {
-                int a = triangles[i], b = triangles[i % 3 == 2 ? i - 2 : i + 1];
-                Vector3 p = vertices[a], q = vertices[b];
-                if (Mathf.Max(p.y, q.y) > ceiling) continue;
-                Vector3Int u = Vector3Int.RoundToInt(p * 1000f);
-                Vector3Int v = Vector3Int.RoundToInt(q * 1000f);
-                // Keep footprint edges and low risers, skip triangulation diagonals.
-                int axes = (u.x != v.x ? 1 : 0) + (u.y != v.y ? 1 : 0) + (u.z != v.z ? 1 : 0);
-                if (axes != 1) continue;
-                if (u.x > v.x || u.y > v.y || u.z > v.z) (u, v) = (v, u);
-                if (!edges.Add((u, v))) continue;
-                lines.Add(a);
-                lines.Add(b);
+                int a = triangles[i], b = triangles[i + 1], c = triangles[i + 2];
+                Vector3Int va = Vector3Int.RoundToInt(vertices[a] * 1000f);
+                Vector3Int vb = Vector3Int.RoundToInt(vertices[b] * 1000f);
+                Vector3Int vc = Vector3Int.RoundToInt(vertices[c] * 1000f);
+                int axesAB = (va.x != vb.x ? 1 : 0) + (va.y != vb.y ? 1 : 0) + (va.z != vb.z ? 1 : 0);
+                int axesBC = (vb.x != vc.x ? 1 : 0) + (vb.y != vc.y ? 1 : 0) + (vb.z != vc.z ? 1 : 0);
+                int axesCA = (vc.x != va.x ? 1 : 0) + (vc.y != va.y ? 1 : 0) + (vc.z != va.z ? 1 : 0);
+                if (axesAB > 1) nonAxisEdges++;
+                if (axesBC > 1) nonAxisEdges++;
+                if (axesCA > 1) nonAxisEdges++;
+                sampledEdges += 3;
             }
+            bool isGeneralMesh = sampledEdges > 0 && nonAxisEdges > sampledEdges * 0.4f;
+
+            if (!isGeneralMesh)
+            {
+                // Heightfield / 3D voxel occupancy box mesh: keep unique orthogonal edges only.
+                var edges = new HashSet<(Vector3Int, Vector3Int)>();
+                for (int i = 0; i < triangles.Length; i++)
+                {
+                    int a = triangles[i], b = triangles[i % 3 == 2 ? i - 2 : i + 1];
+                    Vector3 p = vertices[a], q = vertices[b];
+                    if (useHeightLimit && Mathf.Max(p.y, q.y) > ceiling) continue;
+                    Vector3Int u = Vector3Int.RoundToInt(p * 1000f);
+                    Vector3Int v = Vector3Int.RoundToInt(q * 1000f);
+                    int axes = (u.x != v.x ? 1 : 0) + (u.y != v.y ? 1 : 0) + (u.z != v.z ? 1 : 0);
+                    if (axes != 1) continue;
+                    if (u.x > v.x || (u.x == v.x && (u.y > v.y || (u.y == v.y && u.z > v.z)))) (u, v) = (v, u);
+                    if (!edges.Add((u, v))) continue;
+                    lines.Add(a);
+                    lines.Add(b);
+                }
+            }
+            else
+            {
+                // General TSDF/Poisson mesh: keep boundary edges and crease edges above threshold.
+                float cosThreshold = Mathf.Cos(colliderOverlayCreaseAngle * Mathf.Deg2Rad);
+                var edgeMap = new Dictionary<(Vector3Int, Vector3Int), (int a, int b, Vector3 normal, int count)>();
+                for (int i = 0; i + 2 < triangles.Length; i += 3)
+                {
+                    int i0 = triangles[i], i1 = triangles[i + 1], i2 = triangles[i + 2];
+                    Vector3 p0 = vertices[i0], p1 = vertices[i1], p2 = vertices[i2];
+                    if (useHeightLimit && Mathf.Max(p0.y, Mathf.Max(p1.y, p2.y)) > ceiling) continue;
+                    Vector3 n = Vector3.Cross(p1 - p0, p2 - p0);
+                    if (n.sqrMagnitude < 1e-12f) continue;
+                    n.Normalize();
+
+                    int[] triIdx = { i0, i1, i2 };
+                    for (int e = 0; e < 3; e++)
+                    {
+                        int a = triIdx[e];
+                        int b = triIdx[(e + 1) % 3];
+                        Vector3Int u = Vector3Int.RoundToInt(vertices[a] * 1000f);
+                        Vector3Int v = Vector3Int.RoundToInt(vertices[b] * 1000f);
+                        if (u.x > v.x || (u.x == v.x && (u.y > v.y || (u.y == v.y && u.z > v.z)))) (u, v) = (v, u);
+                        var key = (u, v);
+                        if (!edgeMap.TryGetValue(key, out var rec))
+                        {
+                            edgeMap[key] = (a, b, n, 1);
+                        }
+                        else if (rec.count == 1)
+                        {
+                            if (Vector3.Dot(rec.normal, n) < cosThreshold)
+                            {
+                                lines.Add(rec.a);
+                                lines.Add(rec.b);
+                            }
+                            edgeMap[key] = (rec.a, rec.b, rec.normal, 2);
+                        }
+                    }
+                }
+                foreach (var rec in edgeMap.Values)
+                {
+                    if (rec.count == 1)
+                    {
+                        lines.Add(rec.a);
+                        lines.Add(rec.b);
+                    }
+                }
+            }
+
             colliderLines = new Mesh { indexFormat = proxy.indexFormat, vertices = vertices };
             colliderLines.SetIndices(lines.ToArray(), MeshTopology.Lines, 0);
         }

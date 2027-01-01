@@ -292,6 +292,9 @@ def finalize_one_scene(
     max_splat_linear_scale_m: float,
     max_splats: int,
     light_dir_euler: Tuple[float, float, float],
+    collider_mode: str = "voxel",
+    collider_voxel_m: Optional[float] = None,
+    emit_shadow_catcher: bool = True,
 ) -> Dict[str, object]:
     import numpy as np
     import pycolmap
@@ -503,18 +506,62 @@ def finalize_one_scene(
     p02 = [float(np.percentile(pos_out[:, i], 2)) for i in range(3)]
     p98 = [float(np.percentile(pos_out[:, i], 98)) for i in range(3)]
 
-    # Build clean ~46x46 heightfield proxy_collider.obj (<5k triangles, fast load & solid ball bounce!)
-    sub_for_mesh = pos_out[:: max(1, len(pos_out) // 25000)]
-    pts_tuples = [(float(p[0]), max(0.0, float(p[1])), float(p[2])) for p in sub_for_mesh]
+    # Build refined proxy_collider.obj from all opaque ROI splats (not 25k subsample).
+    from pipeline import collider_builder
+
+    collider_mask = valid_mask & (opa_lin >= 0.30)
+    collider_pts = pos_m[collider_mask]
+    if len(collider_pts) > 250000:
+        stride = max(1, len(collider_pts) // 250000)
+        collider_pts = collider_pts[::stride]
+    pts_tuples = [(float(p[0]), max(-0.05, float(p[1])), float(p[2])) for p in collider_pts]
     span_xz = max(p98[0] - p02[0], p98[2] - p02[2], 1.0)
-    voxel_sz = max(0.14, span_xz / 46.0)
-    verts, faces = train_3dgs_and_mesh.mesh_heightfield(
-        pts_tuples,
-        voxel=voxel_sz,
-        bounds=(p02[0], 0.0, p02[2], p98[0], max(1.5, p98[1]), p98[2]),
-    )
+    mesh_bounds = (p02[0], 0.0, p02[2], p98[0], max(1.5, p98[1]), p98[2])
+
+    if collider_voxel_m is not None and collider_voxel_m > 0.0:
+        voxel_sz = float(collider_voxel_m)
+    else:
+        voxel_sz = max(0.03, min(0.14, span_xz / 120.0))
+
+    if collider_mode == "voxel":
+        verts, faces = collider_builder.build_voxel_occupancy_mesh(
+            pts_tuples,
+            voxel=voxel_sz,
+            min_points_per_voxel=3 if len(pts_tuples) > 50000 else 2,
+            min_neighbors=1,
+            bounds=mesh_bounds,
+            add_floor=True,
+        )
+    elif collider_mode == "refined_heightfield":
+        verts, faces = collider_builder.build_refined_heightfield(
+            pts_tuples,
+            voxel=voxel_sz,
+            top_percentile=95.0,
+            min_points_per_cell=2,
+            bounds=mesh_bounds,
+        )
+    else:
+        sub_for_mesh = pos_out[:: max(1, len(pos_out) // 25000)]
+        legacy_pts = [(float(p[0]), max(0.0, float(p[1])), float(p[2])) for p in sub_for_mesh]
+        legacy_voxel = max(0.14, span_xz / 46.0)
+        verts, faces = train_3dgs_and_mesh.mesh_heightfield(
+            legacy_pts, voxel=legacy_voxel, bounds=mesh_bounds,
+        )
+
     obj_out_path = os.path.join(out_bundle_dir, "proxy_collider.obj")
-    ply_io.write_obj(obj_out_path, verts, faces, f"proxy collider for {scene_id}")
+    ply_io.write_obj(obj_out_path, verts, faces, f"proxy collider ({collider_mode}) for {scene_id}")
+    _log(
+        f"[{scene_id}] wrote {obj_out_path} mode={collider_mode} "
+        f"voxel={voxel_sz:.3f}m ({len(verts)} verts / {len(faces)} tris)"
+    )
+
+    if emit_shadow_catcher:
+        sc_verts, sc_faces = collider_builder.build_floor_shadow_catcher(
+            pts_tuples, bounds=mesh_bounds
+        )
+        sc_path = os.path.join(out_bundle_dir, "shadow_catcher.obj")
+        ply_io.write_obj(sc_path, sc_verts, sc_faces, f"shadow catcher floor for {scene_id}")
+        _log(f"[{scene_id}] wrote {sc_path}")
 
     # 7. Pick real Frame-0 iPhone camera pose looking straight at the core scene (+Z Unity LookRotation)
     cam0_pos = [
@@ -579,6 +626,14 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Finalize real SYSU 3DGS bundles and QA renders")
     ap.add_argument("--work-root", default="/srv/cg-3dgs-work")
     ap.add_argument("--gpu", default="1")
+    ap.add_argument(
+        "--collider-mode",
+        choices=("voxel", "refined_heightfield", "heightfield"),
+        default="voxel",
+        help="proxy collider extraction algorithm",
+    )
+    ap.add_argument("--no-shadow-catcher", action="store_true",
+                    help="skip emitting decoupled shadow_catcher.obj floor mesh")
     args = ap.parse_args(argv)
 
     setup_gpu(str(args.gpu))
@@ -598,6 +653,7 @@ def main(argv=None) -> int:
             "max_splat_linear_scale_m": 0.85,
             "max_splats": 160000,
             "light_dir_euler": (48.0, -32.0, 0.0),
+            "collider_voxel_m": 0.12,
         },
         {
             "scene_id": "sysu_indoor_desk",
@@ -611,12 +667,18 @@ def main(argv=None) -> int:
             "max_splat_linear_scale_m": 0.42,
             "max_splats": 120000,
             "light_dir_euler": (56.0, 24.0, 0.0),
+            "collider_voxel_m": 0.04,
         },
     ]
 
     summary = {}
     for cfg in scenes:
-        summary[cfg["scene_id"]] = finalize_one_scene(render_dir=render_dir, **cfg)
+        summary[cfg["scene_id"]] = finalize_one_scene(
+            render_dir=render_dir,
+            collider_mode=args.collider_mode,
+            emit_shadow_catcher=not args.no_shadow_catcher,
+            **cfg,
+        )
 
     summary_path = os.path.join(render_dir, "finalize_summary.json")
     with open(summary_path, "w", encoding="utf-8") as fh:

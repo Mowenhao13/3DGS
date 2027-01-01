@@ -8,9 +8,11 @@ Training backends
 
 Surface extraction backends
 ---------------------------
-``tsdf``         truncated signed distance fusion from training cameras (open3d)
-``poisson``      screened Poisson reconstruction of the TSDF/point cloud
-``heightfield``  voxel heightfield meshing (robust fallback, no external deps)
+``tsdf``               depth-fused TSDF via pipeline/extract_collider_tsdf.py (open3d + gsplat)
+``poisson``            screened Poisson reconstruction of the point cloud (open3d)
+``voxel``              3D occupancy voxel meshing with greedy merging (pure-Python, keeps overhangs hollow)
+``refined_heightfield``robust percentile heightfield with greedy merging and side culling
+``heightfield``        legacy voxel heightfield meshing (backward-compatible fallback)
 
 All subprocesses are launched with ``CUDA_VISIBLE_DEVICES`` pinned to a
 whitelisted GPU (never 0 or 5).  The freest GPU among {1, 2, 3, 4, 6} is
@@ -203,6 +205,38 @@ def read_vertices_ply(path):
     return verts
 
 
+def read_vertices_and_opacities_ply(path):
+    """Read x, y, z and linear opacities (sigmoid applied) from a 3DGS PLY."""
+    from pipeline import ply_io
+    data = ply_io.read_ply(path)
+    el = data.vertex()
+    if not el.has_property("x"):
+        raise ValueError("PLY has no x property: %s" % path)
+    xs = el.get_column("x")
+    ys = el.get_column("y")
+    zs = el.get_column("z")
+    verts = [(xs.get(i)[0], ys.get(i)[0], zs.get(i)[0]) for i in range(el.count)]
+    opacities = None
+    if el.has_property("opacity"):
+        ops = el.get_column("opacity")
+        opacities = []
+        for i in range(el.count):
+            logit = max(-40.0, min(40.0, float(ops.get(i)[0])))
+            opacities.append(1.0 / (1.0 + math.exp(-logit)))
+    return verts, opacities
+
+
+def compute_normal_search_radius(verts, fraction=0.025, min_radius=0.04, max_radius=0.50):
+    """Compute a safe positive KD-tree radius from the bounding-box diagonal."""
+    if not verts:
+        return min_radius
+    xs = [v[0] for v in verts]
+    ys = [v[1] for v in verts]
+    zs = [v[2] for v in verts]
+    diag = math.sqrt((max(xs) - min(xs)) ** 2 + (max(ys) - min(ys)) ** 2 + (max(zs) - min(zs)) ** 2)
+    return max(min_radius, min(max_radius, diag * fraction))
+
+
 def write_proxy_obj(path, verts, faces, comment="proxy collider mesh"):
     from pipeline import ply_io
     ply_io.write_obj(path, verts, faces, comment)
@@ -271,69 +305,128 @@ def mesh_heightfield(verts, voxel=0.25, floor_percentile=10.0, height_threshold=
     return verts_out, faces
 
 
-def mesh_tsdf(verts, voxel_length=0.1, sdf_trunc=0.04):
-    """TSDF fusion of the splat cloud via open3d (falls back to heightfield)."""
-    o3d = _load_open3d()
-    if o3d is None:
-        _log("open3d unavailable; falling back to heightfield meshing")
-        return mesh_heightfield(verts)
-    try:
-        pcd = o3d.geometry.PointCloud()
-        import numpy as np
-        pcd.points = o3d.utility.Vector3dVector(np.asarray(verts, dtype=np.float64))
-        pcd.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=voxel_length * 3.0, max_nn=30))
-        pcd.orient_normals_consistent_tangent_plane(30)
-        mesh, densities = o3d.geometry.TriangleMesh.create_from_point_cloud_tsdf(
-            pcd, voxel_length=voxel_length, sdf_trunc=sdf_trunc
-        )
-        verts_out = [tuple(v) for v in mesh.vertices]
-        faces = [tuple(int(i) for i in tri) for tri in mesh.triangles]
-        if verts_out and faces:
-            return verts_out, faces
-    except Exception as exc:  # open3d API drift or degenerate cloud
-        _log("TSDF failed (%s); falling back to heightfield" % exc)
-    return mesh_heightfield(verts)
+def mesh_refined_heightfield(verts, voxel=0.15, floor_percentile=10.0, top_percentile=95.0,
+                             height_threshold=0.20, min_points_per_cell=1, bounds=None,
+                             opacities=None, min_opacity=0.25):
+    """Refined 2.5D heightfield with greedy rectangle merging and side culling."""
+    from pipeline import collider_builder
+    return collider_builder.build_refined_heightfield(
+        verts,
+        voxel=voxel,
+        floor_percentile=floor_percentile,
+        top_percentile=top_percentile,
+        height_threshold=height_threshold,
+        min_points_per_cell=min_points_per_cell,
+        bounds=bounds,
+        opacities=opacities,
+        min_opacity=min_opacity,
+    )
 
 
-def mesh_poisson(verts, depth=8):
-    """Screened Poisson reconstruction via open3d (falls back to heightfield)."""
+def mesh_voxel_occupancy(verts, voxel=0.12, min_points_per_voxel=2, min_neighbors=1,
+                         bounds=None, opacities=None, min_opacity=0.30, add_floor=True):
+    """True 3D occupancy voxel mesher keeping overhangs (benches, desks) hollow."""
+    from pipeline import collider_builder
+    return collider_builder.build_voxel_occupancy_mesh(
+        verts,
+        voxel=voxel,
+        min_points_per_voxel=min_points_per_voxel,
+        min_neighbors=min_neighbors,
+        bounds=bounds,
+        opacities=opacities,
+        min_opacity=min_opacity,
+        add_floor=add_floor,
+    )
+
+
+def mesh_tsdf(verts, voxel_length=0.1, sdf_trunc=0.04, opacities=None):
+    """Point-cloud fallback for TSDF requests.
+
+    True TSDF fusion requires rendered multi-view depth frames and camera poses;
+    run ``python3 -m pipeline.extract_collider_tsdf`` on a GPU host for full
+    ScalableTSDFVolume fusion. Here we fall back cleanly to 3D voxel occupancy
+    meshing (which avoids the invalid create_from_point_cloud_tsdf call and
+    preserves overhangs such as benches and desks).
+    """
+    _log(
+        "mesh_tsdf received points without depth frames; falling back to 3D voxel "
+        "occupancy meshing (use pipeline.extract_collider_tsdf for GPU depth fusion)"
+    )
+    return mesh_voxel_occupancy(
+        verts,
+        voxel=max(0.05, float(voxel_length)),
+        min_points_per_voxel=1,
+        min_neighbors=0,
+        opacities=opacities,
+    )
+
+
+def mesh_poisson(verts, depth=8, target_triangles=20000, opacities=None):
+    """Screened Poisson reconstruction via open3d (falls back to 3D voxel mesh)."""
     o3d = _load_open3d()
     if o3d is None:
-        _log("open3d unavailable; falling back to heightfield meshing")
-        return mesh_heightfield(verts)
+        _log("open3d unavailable; falling back to 3D voxel occupancy meshing")
+        return mesh_voxel_occupancy(verts, min_points_per_voxel=1, min_neighbors=0, opacities=opacities)
     try:
         import numpy as np
         pcd = o3d.geometry.PointCloud()
         pcd.points = o3d.utility.Vector3dVector(np.asarray(verts, dtype=np.float64))
-        pcd.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=max(verts[0]) * 0.05 + 0.1, max_nn=30))
+        radius = compute_normal_search_radius(verts)
+        pcd.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=radius, max_nn=30))
         pcd.orient_normals_consistent_tangent_plane(30)
         mesh, densities = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(
             pcd, depth=depth, n_threads=1
         )
+        # Drop low-density outer bubble triangles introduced by Poisson extrapolation.
+        dens_arr = np.asarray(densities)
+        if len(dens_arr) > 0:
+            threshold = float(np.quantile(dens_arr, 0.08))
+            mesh.remove_vertices_by_mask(dens_arr < threshold)
+        mesh.remove_unreferenced_vertices()
+        if target_triangles and len(mesh.triangles) > target_triangles:
+            mesh = mesh.simplify_quadric_decimation(target_number_of_triangles=int(target_triangles))
         verts_out = [tuple(v) for v in mesh.vertices]
         faces = [tuple(int(i) for i in tri) for tri in mesh.triangles]
         if verts_out and faces:
             return verts_out, faces
     except Exception as exc:
-        _log("Poisson failed (%s); falling back to heightfield" % exc)
-    return mesh_heightfield(verts)
+        _log("Poisson failed (%s); falling back to 3D voxel occupancy meshing" % exc)
+    return mesh_voxel_occupancy(verts, min_points_per_voxel=1, min_neighbors=0, opacities=opacities)
 
 
-def extract_proxy_mesh(splat_ply, out_obj, method="heightfield", voxel=0.25, bounds=None):
-    """Extract a low-poly collision proxy mesh from a trained splat PLY."""
+def extract_proxy_mesh(splat_ply, out_obj, method="voxel", voxel=0.25, bounds=None,
+                       top_percentile=95.0, min_density=2, min_opacity=0.25,
+                       shadow_catcher_obj=None):
+    """Extract a proxy collision mesh (and optional flat shadow catcher) from a 3DGS PLY."""
     if not os.path.isfile(splat_ply):
         raise FileNotFoundError(splat_ply)
-    verts = read_vertices_ply(splat_ply)
+    verts, opacities = read_vertices_and_opacities_ply(splat_ply)
     if method == "tsdf":
-        verts_out, faces = mesh_tsdf(verts)
+        verts_out, faces = mesh_tsdf(verts, voxel_length=voxel, opacities=opacities)
     elif method == "poisson":
-        verts_out, faces = mesh_poisson(verts)
+        verts_out, faces = mesh_poisson(verts, opacities=opacities)
+    elif method == "voxel":
+        verts_out, faces = mesh_voxel_occupancy(
+            verts, voxel=voxel, min_points_per_voxel=min_density,
+            bounds=bounds, opacities=opacities, min_opacity=min_opacity,
+        )
+    elif method == "refined_heightfield":
+        verts_out, faces = mesh_refined_heightfield(
+            verts, voxel=voxel, top_percentile=top_percentile,
+            min_points_per_cell=min_density, bounds=bounds,
+            opacities=opacities, min_opacity=min_opacity,
+        )
     elif method == "heightfield":
         verts_out, faces = mesh_heightfield(verts, voxel=voxel, bounds=bounds)
     else:
         raise RuntimeError("Unknown mesh extraction method: %s" % method)
     write_proxy_obj(out_obj, verts_out, faces,
                     "proxy collider extracted with %s from %s" % (method, os.path.basename(splat_ply)))
+    if shadow_catcher_obj:
+        from pipeline import collider_builder
+        sc_verts, sc_faces = collider_builder.build_floor_shadow_catcher(verts, bounds=bounds)
+        write_proxy_obj(shadow_catcher_obj, sc_verts, sc_faces,
+                        "shadow catcher floor for %s" % os.path.basename(splat_ply))
     return out_obj
 
 
@@ -352,9 +445,17 @@ def build_parser():
     ap.add_argument("--gpu", default="auto", help="GPU id, comma list, or 'auto' (freest allowed GPU)")
     ap.add_argument("--max-iters", type=int, default=30000)
     ap.add_argument("--sh-degree", type=int, default=3, choices=(0, 1, 2, 3))
-    ap.add_argument("--mesh", choices=("heightfield", "tsdf", "poisson"), default="heightfield",
+    ap.add_argument("--mesh",
+                    choices=("heightfield", "refined_heightfield", "voxel", "tsdf", "poisson"),
+                    default="voxel",
                     help="proxy collider surface extraction method")
-    ap.add_argument("--mesh-voxel", type=float, default=0.25, help="heightfield voxel size in metres")
+    ap.add_argument("--mesh-voxel", type=float, default=0.25, help="voxel size in metres")
+    ap.add_argument("--mesh-top-percentile", type=float, default=95.0,
+                    help="top percentile for refined_heightfield (suppresses floater spikes)")
+    ap.add_argument("--mesh-min-density", type=int, default=2,
+                    help="minimum splats per voxel/cell before keeping geometry")
+    ap.add_argument("--shadow-catcher", action="store_true",
+                    help="also emit a separate flat shadow_catcher.obj floor mesh")
     ap.add_argument("--train-only", action="store_true", help="skip proxy mesh extraction")
     ap.add_argument("--mesh-only", action="store_true",
                     help="skip training; extract mesh from --ply instead")
@@ -386,7 +487,12 @@ def main(argv=None):
     if not ply_path:
         raise RuntimeError("--ply is required with --mesh-only")
     obj_path = os.path.join(args.output, "proxy_collider.obj")
-    extract_proxy_mesh(ply_path, obj_path, method=args.mesh, voxel=args.mesh_voxel)
+    sc_path = os.path.join(args.output, "shadow_catcher.obj") if args.shadow_catcher else None
+    extract_proxy_mesh(
+        ply_path, obj_path, method=args.mesh, voxel=args.mesh_voxel,
+        top_percentile=args.mesh_top_percentile, min_density=args.mesh_min_density,
+        shadow_catcher_obj=sc_path,
+    )
     _log("proxy collider: %s" % obj_path)
     summary = dict([
         ("splat_ply", os.path.abspath(ply_path)),

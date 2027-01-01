@@ -28,6 +28,7 @@ namespace CG3DGS.Fusion
         public Color accentTint = new Color(0.95f, 0.58f, 0.18f);
         public bool spawnVirtualProps = true;
         public bool spawnPropCubes = true;
+        public bool snapVirtualPropsToCollider = true;
 
         [Header("Sun")]
         public float sunIntensity = 1.15f;
@@ -60,6 +61,7 @@ namespace CG3DGS.Fusion
         Transform _propRoot;
         GameObject _colliderRoot;
         MeshCollider _collider;
+        Mesh _shadowCatcherMesh;
         Light _sun;
         Light _torch;
         float _sunYaw = 52f;
@@ -326,6 +328,17 @@ namespace CG3DGS.Fusion
                 if (old[i].sharedMesh != null) Destroy(old[i].sharedMesh);
                 Destroy(old[i].gameObject);
             }
+            if (_shadowCatcherMesh != null)
+            {
+                Destroy(_shadowCatcherMesh);
+                _shadowCatcherMesh = null;
+            }
+            foreach (Transform child in _colliderRoot.transform)
+            {
+                if (child == null) continue;
+                child.gameObject.SetActive(false);
+                Destroy(child.gameObject);
+            }
 
             string objPath = Path.Combine(sceneDir, "proxy_collider.obj");
             Mesh mesh = null;
@@ -348,6 +361,14 @@ namespace CG3DGS.Fusion
                 mesh.RecalculateBounds();
             }
 
+            string shadowCatcherPath = Path.Combine(sceneDir, "shadow_catcher.obj");
+            bool hasSeparateCatcher = File.Exists(shadowCatcherPath);
+            if (hasSeparateCatcher)
+            {
+                _shadowCatcherMesh = ObjMeshRuntimeLoader.LoadObjMesh(shadowCatcherPath);
+                hasSeparateCatcher = _shadowCatcherMesh != null;
+            }
+
             GameObject go = new GameObject("ProxyCollider_" + Path.GetFileName(sceneDir));
             go.transform.SetParent(_colliderRoot.transform, false);
             MeshFilter mf = go.AddComponent<MeshFilter>();
@@ -357,12 +378,38 @@ namespace CG3DGS.Fusion
             _renderer.SetColliderOverlay(mesh);
             _collider.convex = false;
             MeshRenderer mr = go.AddComponent<MeshRenderer>();
-            mr.sharedMaterial = shadowCatcherMaterial;
-            mr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
-            mr.receiveShadows = true;
+            if (hasSeparateCatcher)
+            {
+                // Decoupled mode: proxy_collider.obj handles physics only; shadow_catcher.obj renders shadows.
+                mr.enabled = false;
+                GameObject catcherGo = new GameObject("ShadowCatcher_" + Path.GetFileName(sceneDir));
+                catcherGo.transform.SetParent(_colliderRoot.transform, false);
+                catcherGo.AddComponent<MeshFilter>().sharedMesh = _shadowCatcherMesh;
+                MeshRenderer catcherMr = catcherGo.AddComponent<MeshRenderer>();
+                catcherMr.sharedMaterial = shadowCatcherMaterial;
+                catcherMr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+                catcherMr.receiveShadows = true;
+            }
+            else
+            {
+                mr.sharedMaterial = shadowCatcherMaterial;
+                mr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+                mr.receiveShadows = true;
+            }
 
             RoamingCameraController roam = FindObjectOfType<RoamingCameraController>();
             if (roam != null) roam.SetGroundWalkAvailable(true, null);
+        }
+
+        Vector3 SnapToColliderSurface(Vector3 pos, float probeUp, float maxDrop)
+        {
+            if (!snapVirtualPropsToCollider || _collider == null) return pos;
+            Ray downRay = new Ray(pos + Vector3.up * probeUp, Vector3.down);
+            if (_collider.Raycast(downRay, out RaycastHit hit, probeUp + maxDrop))
+            {
+                return hit.point;
+            }
+            return pos;
         }
 
         // ------------------------------------------------------------- virtual props
@@ -384,11 +431,15 @@ namespace CG3DGS.Fusion
             Quaternion facing = Quaternion.Euler(0f, manifest.default_camera_euler.y, 0f);
             Vector3 Anchor(Vector3 courtyard, Vector3 tabletop, float side)
             {
-                if (court) return courtyard;
-                if (desk) return tabletop;
-                Vector3 p = origin + facing * new Vector3(side, 0f, 6f);
-                p.y = 0f;
-                return p;
+                Vector3 p;
+                if (court) p = courtyard;
+                else if (desk) p = tabletop;
+                else
+                {
+                    p = origin + facing * new Vector3(side, 0f, 6f);
+                    p.y = 0f;
+                }
+                return SnapToColliderSurface(p, desk ? 0.15f : 0.6f, desk ? 0.25f : 1.0f);
             }
 
             Color jade = new Color(0.26f, 0.60f, 0.55f);
@@ -482,6 +533,7 @@ namespace CG3DGS.Fusion
         void OnDestroy()
         {
             if (_collider != null && _collider.sharedMesh != null) Destroy(_collider.sharedMesh);
+            if (_shadowCatcherMesh != null) Destroy(_shadowCatcherMesh);
             if (_ownedPropMaterial != null) Destroy(_ownedPropMaterial);
             if (_ownedShadowMaterial != null) Destroy(_ownedShadowMaterial);
             if (_renderer != null) _renderer.ReleaseBuffers();
