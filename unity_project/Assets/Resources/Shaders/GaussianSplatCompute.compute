@@ -1,0 +1,354 @@
+// CG3DGS Gaussian splatting compute pipeline (Built-in Render Pipeline, DX12 / Metal).
+//
+// CSPreprocessAndProject:
+//   1. 6-plane view-frustum culling with per-splat bounding spheres.
+//   2. Distance-adaptive LOD: deterministic far-splat subsampling + projected radius threshold.
+//   3. 3D covariance Sigma = R S S^T R^T from linear scale and normalized quaternion.
+//   4. EWA perspective projection Sigma' = J W Sigma W^T J^T into a 2D conic + eigen axes.
+//   5. Dynamic directional + point-light tint modulation and SH1 view-dependent color.
+//   6. Atomic append of the visible splat projection + view depth into the sort buffers.
+//
+// CSInitSortKeys / CSBitonicSortStep:
+//   Power-of-two padded GPU Bitonic sort, back-to-front (descending view depth) so
+//   alpha blending is exact on both Metal and Direct3D12.
+//
+// The compute stage keeps every 2D quantity in a Y-up pixel space tied to view-space
+// +Y. The render vertex shader converts pixel offsets back into world-space offsets
+// along the camera right/up axes and projects with unity_MatrixVP, so Direct3D12 and
+// Metal render-target Y conventions never leak into the splat math.
+
+#pragma kernel CSPreprocessAndProject
+#pragma kernel CSInitSortKeys
+#pragma kernel CSBitonicSortStep
+
+#define SORT_PAD_KEY -1e30
+#define SH_C0 0.28209479177387814347
+#define SH_C1 0.48860251190291992159
+
+// CPU/GPU shared 64-byte splat record. Must match GaussianSplatCPU in C#.
+struct GaussianSplatGPU
+{
+    float3 pos;
+    float opacityLinear;
+    float3 colorDC;
+    float pad0;
+    float3 scaleLinear;
+    float pad1;
+    float4 rotQuat; // xyzw = quaternion x, y, z, w
+};
+
+// Per-visible-splat projection record (96 bytes, float4 aligned).
+struct SplatProj
+{
+    float4 colorDC;     // rgb = SH degree 0 color after dynamic light tint, a = opacity
+    float4 colorSH;     // rgb = SH degree 1 view-dependent color after tint, a = opacity
+    float4 conicDepth;  // xyz = inverse 2D covariance (Y-up pixels), w = view-space depth
+    float4 worldPos;    // xyz = world-space center, w = global scale used for this splat
+    float4 axes;        // xy = major eigen axis (Y-up pixels), zw = minor eigen axis (pixels)
+    uint4 indexRank;    // x = source splat index, y = visible slot, z = ordinal, w = pad
+};
+
+StructuredBuffer<GaussianSplatGPU> _Splats;
+StructuredBuffer<float> _ShRest1;          // 9 floats per splat (f_rest_0..8), optional
+RWStructuredBuffer<SplatProj> _VisibleSplats;
+RWStructuredBuffer<float> _SortKeys;       // view-space depth padded to a power of two
+RWStructuredBuffer<uint> _SortIndices;     // visible slot index, sorted back-to-front
+RWStructuredBuffer<uint> _SortPayload;     // source splat index carried alongside the key
+RWStructuredBuffer<uint> _VisibleCounter;  // [0] = visible count
+
+uint _SplatCount;
+uint _PaddedCount;
+float4x4 _MatrixVP;        // standard projection * view * object, used for culling planes
+float4x4 _MatrixView;      // camera worldToCameraMatrix
+float4x4 _MatrixObjectToWorld;
+float4 _ScreenParams;      // x = width, y = height, zw unused
+float4 _FocalParams;       // x = fx (pixels), y = fy (pixels), zw unused
+float4 _CameraPos;         // xyz = world camera position, w = global scale multiplier
+float4 _FrustumPlanes[6];  // world-space planes (normal.xyz, distance)
+uint _EnableFrustumCulling;
+uint _EnableDistanceLod;
+float _LodNearDistance;
+float _MaxRenderDistance;
+float _MinOpacityThreshold;
+uint _HasShRest;
+uint _SortStage;           // current bitonic block size (2, 4, 8, ...)
+uint _SortStride;          // half distance inside the block
+
+float4 _DynamicLightTint;  // rgb tint, a = blend amount
+float4 _LightDir;          // xyz = direction toward the light, w = intensity
+float4 _PointLightPos;     // xyz world position, w = range
+float4 _PointLightColor;   // rgb color, a = intensity
+
+// Sigma = R S S^T R^T for a Gaussian with linear scale and a normalized quaternion.
+// Returns the three rows of the symmetric 3x3 covariance matrix.
+void BuildCovariance3D(float3 scale, float4 quat, out float3 row0, out float3 row1, out float3 row2)
+{
+    float w = quat.w;
+    float x = quat.x;
+    float y = quat.y;
+    float z = quat.z;
+
+    float xx = x * x;
+    float yy = y * y;
+    float zz = z * z;
+    float xy = x * y;
+    float xz = x * z;
+    float yz = y * z;
+    float wx = w * x;
+    float wy = w * y;
+    float wz = w * z;
+
+    float3 r0 = float3(1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy));
+    float3 r1 = float3(2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx));
+    float3 r2 = float3(2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy));
+
+    // M = R * S rows, then Sigma = M M^T with Sigma_ij = dot(m_i, m_j).
+    float3 m0 = r0 * scale;
+    float3 m1 = r1 * scale;
+    float3 m2 = r2 * scale;
+
+    row0 = float3(dot(m0, m0), dot(m0, m1), dot(m0, m2));
+    row1 = float3(dot(m1, m0), dot(m1, m1), dot(m1, m2));
+    row2 = float3(dot(m2, m0), dot(m2, m1), dot(m2, m2));
+}
+
+[numthreads(64, 1, 1)]
+void CSPreprocessAndProject(uint3 dtid : SV_DispatchThreadID)
+{
+    uint index = dtid.x;
+    if (index >= _SplatCount)
+    {
+        return;
+    }
+
+    GaussianSplatGPU s = _Splats[index];
+
+    // Opacity threshold culls fully transparent splats before any matrix math.
+    if (s.opacityLinear < _MinOpacityThreshold)
+    {
+        return;
+    }
+
+    // Shrink each Gaussian in place to stay registered to the collider.
+    float globalScale = max(_CameraPos.w, 1e-6);
+    float3 worldPos = mul(_MatrixObjectToWorld, float4(s.pos, 1.0)).xyz;
+
+    // 6-plane view-frustum culling with per-splat bounding-sphere radius (3 sigma).
+    float boundingRadius = max(max(s.scaleLinear.x, s.scaleLinear.y), s.scaleLinear.z) * globalScale * 3.0;
+    boundingRadius = max(boundingRadius, 1e-4);
+    if (_EnableFrustumCulling != 0)
+    {
+        [unroll]
+        for (int p = 0; p < 6; p++)
+        {
+            float dist = dot(_FrustumPlanes[p].xyz, worldPos) + _FrustumPlanes[p].w;
+            if (dist < -boundingRadius)
+            {
+                return;
+            }
+        }
+    }
+
+    if (_EnableDistanceLod != 0)
+    {
+        float camDist = distance(worldPos, _CameraPos.xyz);
+        if (camDist > _MaxRenderDistance)
+        {
+            return;
+        }
+
+        // Distance-adaptive LOD: deterministically subsample far splats and drop splats
+        // whose projected radius falls below roughly a pixel.
+        float lodT = saturate((camDist - _LodNearDistance) / max(_MaxRenderDistance - _LodNearDistance, 1e-4));
+        uint stride = (uint)(lodT * 3.0) + 1;   // 1 near, up to 4 far
+        if (stride > 1 && (index % stride) != 0)
+        {
+            return;
+        }
+
+        if (camDist > _LodNearDistance && boundingRadius / max(camDist, 1e-4) < 0.0008)
+        {
+            return;
+        }
+    }
+
+    // View transform W: Unity view space looks down -Z, so depth = -t.z.
+    float3 t = mul(_MatrixView, float4(worldPos, 1.0)).xyz;
+    float viewDepth = -t.z;
+    if (viewDepth <= 0.05)
+    {
+        return;
+    }
+
+    // 3D covariance Sigma = R S S^T R^T.
+    float3 covRow0, covRow1, covRow2;
+    BuildCovariance3D(s.scaleLinear * globalScale, s.rotQuat, covRow0, covRow1, covRow2);
+
+    // EWA perspective Jacobian J (2x3) in Y-up pixel units.
+    // px = fx * t.x / viewDepth with viewDepth = -t.z, so d(px)/d(t.z) = +fx * t.x / viewDepth^2.
+    float fx = _FocalParams.x;
+    float fy = _FocalParams.y;
+    float invZ = 1.0 / viewDepth;
+    float invZ2 = invZ * invZ;
+    float3 j0 = float3(fx * invZ, 0.0, fx * t.x * invZ2);
+    float3 j1 = float3(0.0, fy * invZ, fy * t.y * invZ2);
+
+    // Sigma' = J W Sigma W^T J^T.
+    float3x3 W = (float3x3)_MatrixView;
+    float3x3 cov3d = float3x3(covRow0, covRow1, covRow2);
+    float3x3 Vrk = mul(W, mul(cov3d, transpose(W)));
+
+    float2x3 J = float2x3(j0, j1);
+    float3x2 Jt = transpose(J);
+    float2x2 cov2d = mul(J, mul(Vrk, Jt));
+
+    // Low-pass filter keeps the conic well conditioned at grazing angles.
+    cov2d._m00 += 0.3;
+    cov2d._m11 += 0.3;
+
+    float det = cov2d._m00 * cov2d._m11 - cov2d._m01 * cov2d._m10;
+    if (det <= 1e-9)
+    {
+        return;
+    }
+    float invDet = 1.0 / det;
+    float3 conic = float3(cov2d._m11 * invDet, -cov2d._m01 * invDet, cov2d._m00 * invDet);
+
+    // Eigen decomposition of the symmetric 2x2 covariance for the quad extent.
+    float trace = cov2d._m00 + cov2d._m11;
+    float diff = cov2d._m00 - cov2d._m11;
+    float disc = sqrt(max(diff * diff + 4.0 * cov2d._m01 * cov2d._m10, 0.0));
+    float lambda1 = max(0.5 * (trace + disc), 1e-6);
+    float lambda2 = max(0.5 * (trace - disc), 1e-6);
+
+    float2 v1 = float2(cov2d._m01, lambda1 - cov2d._m00);
+    float len1 = length(v1);
+    v1 = len1 > 1e-8 ? v1 / len1 : float2(1.0, 0.0);
+    float2 v2 = float2(-v1.y, v1.x);
+
+    // 2 sigma extent per axis, clamped against grazing-angle explosions.
+    float2 axis1 = v1 * (2.0 * sqrt(lambda1));
+    float2 axis2 = v2 * (2.0 * sqrt(lambda2));
+    float maxRadius = 0.45 * max(_ScreenParams.x, _ScreenParams.y);
+    float axis1Len = length(axis1);
+    float axis2Len = length(axis2);
+    if (axis1Len > maxRadius) axis1 *= maxRadius / axis1Len;
+    if (axis2Len > maxRadius) axis2 *= maxRadius / axis2Len;
+    if (axis1Len < 0.05 || axis2Len < 0.05)
+    {
+        return;
+    }
+
+    // SH degree 0 diffuse color and optional degree 1 view-dependent color.
+    float3 diffuse = 0.5 + SH_C0 * s.colorDC;
+    float3 shColor = diffuse;
+    if (_HasShRest != 0)
+    {
+        float3 dir = normalize(_CameraPos.xyz - worldPos);
+        int restBase = (int)index * 9;
+        shColor += SH_C1 * float3(
+            -_ShRest1[restBase + 0] * dir.y + _ShRest1[restBase + 1] * dir.z - _ShRest1[restBase + 2] * dir.x,
+            -_ShRest1[restBase + 3] * dir.y + _ShRest1[restBase + 4] * dir.z - _ShRest1[restBase + 5] * dir.x,
+            -_ShRest1[restBase + 6] * dir.y + _ShRest1[restBase + 7] * dir.z - _ShRest1[restBase + 8] * dir.x);
+    }
+
+    // Dynamic lighting: ambient wrap from the dominant light direction plus a
+    // point-light pool on nearby splats.
+    float3 toLight = normalize(_LightDir.xyz);
+    float lambert = saturate(dot(normalize(worldPos - _CameraPos.xyz), toLight) * 0.5 + 0.5);
+    float3 tint = lerp(float3(1.0, 1.0, 1.0), _DynamicLightTint.rgb, saturate(_DynamicLightTint.a));
+    float3 lightMul = tint * (0.75 + 0.25 * lambert * _LightDir.w);
+
+    float3 toPoint = _PointLightPos.xyz - worldPos;
+    float pointDist = length(toPoint);
+    float pointAtten = 0.0;
+    if (_PointLightPos.w > 1e-4)
+    {
+        pointAtten = saturate(1.0 - pointDist / _PointLightPos.w);
+        pointAtten = pointAtten * pointAtten * _PointLightColor.a;
+    }
+    float3 pointMul = _PointLightColor.rgb * pointAtten * 0.35;
+
+    float3 litDC = diffuse * lightMul + pointMul;
+    float3 litSH = shColor * lightMul + pointMul;
+
+    uint slot;
+    InterlockedAdd(_VisibleCounter[0], 1, slot);
+    if (slot >= _PaddedCount)
+    {
+        return;
+    }
+
+    SplatProj proj;
+    proj.colorDC = float4(litDC, s.opacityLinear);
+    proj.colorSH = float4(litSH, s.opacityLinear);
+    proj.conicDepth = float4(conic, viewDepth);
+    proj.worldPos = float4(worldPos, globalScale);
+    proj.axes = float4(axis1, axis2);
+    proj.indexRank = uint4(index, slot, slot, 0);
+    _VisibleSplats[slot] = proj;
+
+    _SortKeys[slot] = viewDepth;
+    _SortIndices[slot] = slot;
+    _SortPayload[slot] = index;
+}
+
+[numthreads(64, 1, 1)]
+void CSInitSortKeys(uint3 dtid : SV_DispatchThreadID)
+{
+    uint index = dtid.x;
+    if (index >= _PaddedCount) return;
+
+    // Clamp the atomic counter once so the renderer reads a bounded visible count.
+    uint visible = min(_VisibleCounter[0], _PaddedCount);
+    if (index == 0)
+    {
+        _VisibleCounter[0] = visible;
+    }
+
+    if (index >= visible)
+    {
+        _SortKeys[index] = SORT_PAD_KEY;
+        _SortIndices[index] = 0;
+        _SortPayload[index] = 0;
+    }
+}
+
+[numthreads(256, 1, 1)]
+void CSBitonicSortStep(uint3 dtid : SV_DispatchThreadID)
+{
+    uint i = dtid.x;
+    if (i >= _PaddedCount) return;
+
+    uint j = i ^ _SortStride;
+    if (j <= i) return;   // only the lower thread of each pair acts
+
+    // Back-to-front order: descending view depth, padded keys sink to the tail.
+    bool descendingBlock = ((i & _SortStage) == 0);
+    float keyI = _SortKeys[i];
+    float keyJ = _SortKeys[j];
+
+    bool swap;
+    if (descendingBlock)
+    {
+        swap = keyI < keyJ;
+    }
+    else
+    {
+        swap = keyI > keyJ;
+    }
+
+    if (swap)
+    {
+        _SortKeys[i] = keyJ;
+        _SortKeys[j] = keyI;
+        uint idxI = _SortIndices[i];
+        uint idxJ = _SortIndices[j];
+        _SortIndices[i] = idxJ;
+        _SortIndices[j] = idxI;
+        uint payI = _SortPayload[i];
+        uint payJ = _SortPayload[j];
+        _SortPayload[i] = payJ;
+        _SortPayload[j] = payI;
+    }
+}

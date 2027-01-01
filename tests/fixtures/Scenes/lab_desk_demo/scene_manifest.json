@@ -1,0 +1,70 @@
+{
+  "scene_id": "lab_desk_demo",
+  "display_name": "Lab Desk Workstation - Second Scene",
+  "coordinate_frame": "unity_yup_leveled",
+  "splat_count": 9000,
+  "sh_degree": 1,
+  "ply_file": "point_cloud.ply",
+  "collider_obj_file": "proxy_collider.obj",
+  "bounds_min": [
+    -4.0,
+    -0.1,
+    -4.0
+  ],
+  "bounds_max": [
+    4.0,
+    3.0,
+    4.0
+  ],
+  "default_camera_pos": [
+    0.2,
+    1.65,
+    2.9
+  ],
+  "default_camera_euler": [
+    14.0,
+    180.0,
+    0.0
+  ],
+  "beacons": [
+    [
+      -1.02,
+      1.0,
+      -2.55
+    ],
+    [
+      0.95,
+      1.45,
+      -2.72
+    ],
+    [
+      1.4,
+      1.85,
+      -3.9
+    ]
+  ],
+  "light_dir_euler": [
+    42.0,
+    28.0,
+    0.0
+  ],
+  "description": "Research lab workstation with oak desk, laptop, arched lamp and window",
+  "sunlight_color": [
+    1.0,
+    0.97,
+    0.9
+  ],
+  "ambient_color": [
+    0.5,
+    0.54,
+    0.6
+  ],
+  "splat_budget": 9000,
+  "tags": [
+    "lab",
+    "desk",
+    "laptop",
+    "lamp",
+    "window"
+  ]
+}

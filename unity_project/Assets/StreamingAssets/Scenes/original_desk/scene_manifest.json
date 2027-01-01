@@ -1,0 +1,71 @@
+{
+  "scene_id": "original_desk",
+  "display_name": "Desk / Original",
+  "coordinate_frame": "unity_yup_leveled",
+  "splat_count": 120000,
+  "sh_degree": 1,
+  "ply_file": "point_cloud.ply",
+  "collider_obj_file": "proxy_collider.obj",
+  "bounds_min": [
+    -6.2113,
+    -0.3,
+    -0.7703
+  ],
+  "bounds_max": [
+    5.7735,
+    3.4334,
+    6.8346
+  ],
+  "default_camera_pos": [
+    -0.71137,
+    1.13866,
+    -0.38663
+  ],
+  "default_camera_euler": [
+    -2.5156,
+    357.0112,
+    -0.8059
+  ],
+  "beacons": [
+    [
+      -1.15,
+      0.86,
+      0.55
+    ],
+    [
+      0.05,
+      0.92,
+      0.85
+    ],
+    [
+      0.95,
+      0.86,
+      1.65
+    ]
+  ],
+  "light_dir_euler": [
+    56.0,
+    24.0,
+    0.0
+  ],
+  "capture_source": "iPhone 4K 30 fps, pycolmap + gsplat, 7000 steps",
+  "registered_views": 83,
+  "raw_trained_splats": 574500,
+  "metric_scale_factor": 0.5675,
+  "ransac_floor_inlier_ratio": 0.328,
+  "default_vertical_fov": 34.6488,
+  "visual_bounds_min": [
+    -6.211306095123291,
+    -0.30000001192092896,
+    -0.7703409194946289
+  ],
+  "visual_bounds_max": [
+    5.773455619812012,
+    3.433446168899536,
+    6.834624290466309
+  ],
+  "bounds_description": "Shared gameplay bounds for the collision proxy. Visual coverage differs by point selection.",
+  "quality_profile": "original",
+  "source_scene": "sysu_indoor_desk",
+  "offline_raw_two_views_psnr_db": 32.54
+}

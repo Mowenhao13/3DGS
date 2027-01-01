@@ -1,0 +1,70 @@
+{
+  "scene_id": "courtyard_demo",
+  "display_name": "SYSU Courtyard - Demo Baseline",
+  "coordinate_frame": "unity_yup_leveled",
+  "splat_count": 12000,
+  "sh_degree": 1,
+  "ply_file": "point_cloud.ply",
+  "collider_obj_file": "proxy_collider.obj",
+  "bounds_min": [
+    -11.0,
+    -0.12,
+    -11.0
+  ],
+  "bounds_max": [
+    11.0,
+    7.010386959495109,
+    11.0
+  ],
+  "default_camera_pos": [
+    0.0,
+    2.6,
+    12.5
+  ],
+  "default_camera_euler": [
+    12.0,
+    180.0,
+    0.0
+  ],
+  "beacons": [
+    [
+      -7.5,
+      1.6,
+      -8.0
+    ],
+    [
+      0.0,
+      2.4,
+      0.0
+    ],
+    [
+      7.5,
+      1.6,
+      -8.0
+    ]
+  ],
+  "light_dir_euler": [
+    48.0,
+    -32.0,
+    0.0
+  ],
+  "description": "Red-brick colonnade courtyard with central banyan planter and stone bench",
+  "sunlight_color": [
+    1.0,
+    0.94,
+    0.82
+  ],
+  "ambient_color": [
+    0.45,
+    0.5,
+    0.58
+  ],
+  "splat_budget": 12000,
+  "tags": [
+    "courtyard",
+    "brick",
+    "colonnade",
+    "banyan",
+    "benchmark"
+  ]
+}

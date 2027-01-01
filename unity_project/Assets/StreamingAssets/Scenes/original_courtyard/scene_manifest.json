@@ -1,0 +1,71 @@
+{
+  "scene_id": "original_courtyard",
+  "display_name": "Courtyard / Original",
+  "coordinate_frame": "unity_yup_leveled",
+  "splat_count": 160000,
+  "sh_degree": 1,
+  "ply_file": "point_cloud.ply",
+  "collider_obj_file": "proxy_collider.obj",
+  "bounds_min": [
+    -12.1302,
+    -0.3,
+    -12.7351
+  ],
+  "bounds_max": [
+    10.9932,
+    5.633,
+    12.3084
+  ],
+  "default_camera_pos": [
+    2.931489,
+    1.391621,
+    7.492578
+  ],
+  "default_camera_euler": [
+    11.167692,
+    192.021235,
+    1.339857
+  ],
+  "beacons": [
+    [
+      -6.322,
+      1.05,
+      1.124
+    ],
+    [
+      4.15,
+      1.05,
+      3.927
+    ],
+    [
+      1.982,
+      1.05,
+      -7.099
+    ]
+  ],
+  "light_dir_euler": [
+    48.0,
+    -32.0,
+    0.0
+  ],
+  "capture_source": "iPhone 4K 30 fps, pycolmap + gsplat, 7000 steps",
+  "registered_views": 189,
+  "raw_trained_splats": 2051592,
+  "metric_scale_factor": 2.0952,
+  "ransac_floor_inlier_ratio": 0.671,
+  "default_vertical_fov": 34.70969,
+  "visual_bounds_min": [
+    -12.130175590515137,
+    -0.30000001192092896,
+    -12.73505973815918
+  ],
+  "visual_bounds_max": [
+    10.993208885192871,
+    5.633007049560547,
+    12.30844497680664
+  ],
+  "bounds_description": "Shared gameplay bounds for the collision proxy. Visual coverage differs by point selection.",
+  "quality_profile": "original",
+  "source_scene": "sysu_courtyard_bench",
+  "offline_raw_two_views_psnr_db": 20.88
+}

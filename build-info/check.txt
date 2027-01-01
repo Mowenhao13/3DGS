@@ -1,0 +1,10 @@
+New refs netstandard@2.1.0.0, UnityEngine.AudioModule@0.0.0.0, UnityEngine.CoreModule@0.0.0.0, UnityEngine.ImageConversionModule@0.0.0.0, UnityEngine.IMGUIModule@0.0.0.0, UnityEngine.InputLegacyModule@0.0.0.0, UnityEngine.JSONSerializeModule@0.0.0.0, UnityEngine.PhysicsModule@0.0.0.0, UnityEngine.TextRenderingModule@0.0.0.0
+PASS PE IL-only, assembly identity, reference parity, retained named methods: 418 original, 422 stage, 431 new.
+PASS discovery priority, 6 slots, T cycles, all location pairs, unknown folders, FOV.
+PASS [1] Courtyard / Optimized, 160000 splats, 1440000 SH1 coefficients.
+PASS [2] Desk / Optimized, 120000 splats, 1080000 SH1 coefficients.
+PASS [3] Courtyard / HQ, 1040000 splats, 9360000 SH1 coefficients.
+PASS [4] Desk / HQ, 520000 splats, 4680000 SH1 coefficients.
+PASS [5] Courtyard / Original, 160000 splats, 1440000 SH1 coefficients.
+PASS [6] Desk / Original, 120000 splats, 1080000 SH1 coefficients.
+PASS both manifest readers, poses, lighting, bounds, beacons and proxy per location.

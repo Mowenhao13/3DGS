@@ -1,0 +1,14 @@
+{
+  "sysu_courtyard_bench": {
+    "raw": "faf7a3df7a6d490493d3a77ed3fc867a9d52538643a96a0fce6bb3ef9c947191",
+    "rank": "d49025132de886fde91eff8d874bde03d7d939cd72210f2f760cf73ebec82230",
+    "equal": "6562e056d3e1421c546a61c95a140c9ead0a6fcd7fb05f5d3c70db8b5d2b025b",
+    "high": "60153c2ab8c821430518602def7712b0e29e7e5887f61cccc9f5b0a735c1ad3c"
+  },
+  "sysu_indoor_desk": {
+    "raw": "e9ca5b0c904817f4ee07e9b224ba953e2bc5ee3f59ce70b32ec52f89d110707c",
+    "rank": "363ee82f9e20831e3c6d95f5d6efc032d73e536d9e8a5357a49d3f1406406d5f",
+    "equal": "04d9ebb36b2b1def2de1267a5266c2dc2793a8c942a5a2626dbcd5ba4b6d6221",
+    "high": "ca03080395e0fee36e7a66b0e9d7e68a2d32338e93ed5aa63e0730c4b04ea39e"
+  }
+}

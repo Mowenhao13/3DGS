@@ -1,0 +1,53 @@
+# Generated large pruning rank caches
+pruning/ranks/*.npy
+
+# Large runtime 3DGS PLY models (keep manifests & proxy_collider.obj)
+unity_project/Assets/StreamingAssets/Scenes/*/point_cloud.ply
+
+# Unity generated files
+unity_project/Library/
+unity_project/Temp/
+unity_project/Obj/
+unity_project/Logs/
+unity_project/Builds/
+unity_project/Build/
+unity_project/UserSettings/
+unity_project/MemoryCaptures/
+*.csproj
+*.unityproj
+*.sln
+*.suo
+*.pidb
+*.booproj
+*.svd
+*.pdb
+*.mdb
+*.opendb
+*.VC.db
+
+# Compiled native libraries & build outputs
+*.dylib
+*.so
+*.dll
+*.exe
+*.app
+release/
+dist/
+artifacts/
+reproduced/
+recomputed/
+verification/
+
+# Python cache & virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
